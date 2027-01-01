@@ -1,0 +1,634 @@
+openapi: 3.1.0
+info:
+  title: Duel Service Player API
+  version: '1'
+  description: |
+    Use the HTTP base URL that the service reports at startup. The API exchanges JSON.
+    Send all POST requests with the application/json content type.
+
+    The openapi field gives the specification version. The info.version field gives the
+    player protocol version. The coreVersion field identifies the rules behavior.
+    Use ruleId to select a ruleset. The pool field identifies the resource version.
+    The revision field tracks only changes visible to the current seat.
+
+    Check capabilities before creating a duel. Stop if a required version, resource,
+    or choice type is unavailable. Only the types listed in choiceTypes are supported.
+    The remaining types in the schema are reserved for future use.
+
+    The service accepts only declared inputs. A duel starts as soon as creation succeeds.
+    The service retains the authoritative game state, accepted choices, and random
+    generator state only until the server process exits.
+paths:
+  /capabilities:
+    parameters:
+      - $ref: '#/components/parameters/API'
+      - $ref: '#/components/parameters/Core'
+    get:
+      operationId: capabilities
+      description: |
+        This endpoint requires no authentication. GET /capabilities with X-API-Version
+        set to 1 returns the 200 example. Setting it to 2 returns the 409 example
+        named incompatible. Omit the version header to discover supported versions.
+      security: []
+      responses:
+        '200':
+          description: Supported versions, available decks, and supported choice types.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capabilities' }
+              example:
+                apiVersion: '1'
+                coreVersions: [&core 06bc4a5729080128ab5e085a15f40c9b2ff1d2ad]
+                build: local-v1
+                pool: standard
+                rulesets: [&rule 001-five-monster-zones]
+                decks: [{id: 'deck:A', ruleId: *rule}, {id: 'deck:B', ruleId: *rule}]
+                choiceTypes: [action, card, zone, position, many]
+                features: [sessions, views, choices, events]
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Failure' }
+  /duels:
+    parameters:
+      - $ref: '#/components/parameters/API'
+      - $ref: '#/components/parameters/Core'
+    post:
+      operationId: createDuel
+      security: [{ Organizer: [] }]
+      description: |
+        Use the organizer token configured at startup. Choose two decks from the
+        current catalog that match the ruleset. List the deck for seat 0 first,
+        followed by the deck for seat 1.
+
+        To reproduce the initial state, use the same versions, card pool contents,
+        ruleset, decks in seat order, seed, and shuffle mode.
+
+        Omitting coreVersion returns 400 CORE_REQUIRED. Unsupported or conflicting
+        versions return 409 CORE_UNSUPPORTED. Invalid or incompatible resources
+        return 400 INVALID_RESOURCE. A failed request creates no duel. Correct the
+        request and try again.
+
+        Privately send each player the service URL, duelId, coreVersion, and their
+        own seat and token. The organizer token cannot answer choice requests.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDuel' }
+            example: {coreVersion: *core, ruleId: *rule, decks: ['deck:A', 'deck:B'], seed: 1, shuffle: identity}
+      responses:
+        '201':
+          description: The duel has started. The credentials in this example are fictitious.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Created' }
+              example: {duelId: d, coreVersion: *core, seats: [{seat: 0, token: exampleA}, {seat: 1, token: exampleB}]}
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Failure' }
+  /duels/{id}:
+    parameters: &seatParams
+      - $ref: '#/components/parameters/Id'
+      - $ref: '#/components/parameters/API'
+      - $ref: '#/components/parameters/Core'
+    get:
+      operationId: observe
+      security: [{ SeatToken: [] }]
+      description: |
+        Poll with the seat token for this duel, for example with GET /duels/d.
+        Repeated reads have no side effects. Verify the duel ID, version, and seat.
+        When revision changes, replace the entire local snapshot with the latest
+        one. The current request can change without any new events.
+
+        After reconnecting, fetch the snapshot again with the same token. An unanswered
+        request keeps its ID while it remains valid. If the service accepted an answer,
+        the snapshot shows the subsequent state.
+
+        No answer is needed while the status is waiting. Once the status is finished,
+        you can still read the result and retrieve any events you missed.
+      responses:
+        '200': { $ref: '#/components/responses/Observation' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Failure' }
+  /duels/{id}/answers:
+    parameters: *seatParams
+    post:
+      operationId: answer
+      security: [{ SeatToken: [] }]
+      description: |
+        Only the seat named in the current request can answer it, for example with
+        POST /duels/d/answers. The id and type must match the current request for this
+        duel. Choose references from the current options and respect the min and max
+        bounds. Follow the rules for uniqueness, ordering, object selection, costs,
+        and target combinations.
+
+        Mixing ref and refs or repeating a reference returns 400 INVALID_REQUEST.
+        A well-formed but illegal choice, such as a reference from a previous request,
+        returns 422 ILLEGAL_CHOICE. The service rejects the entire selection and lets
+        you answer the same request again.
+
+        A rejected answer leaves the request open, pays no costs, and consumes no
+        random input. An accepted answer closes the request immediately and cannot
+        be withdrawn, even if it produces no events. At most one concurrent answer
+        can succeed for a given request.
+
+        If the request is stale, the duel has ended, or you lost the response, fetch
+        a fresh snapshot. Never reuse an earlier answer for a new request.
+
+        The examples below match ChoiceRequest.examples in order. They show how to
+        pass priority, choose any two cards, select materials one at a time, and
+        finish the selection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChoiceResponse' }
+            examples:
+              pass: {value: {id: q, type: action, ref: q.0}}
+              two: {value: {id: m, type: many, refs: [m.0, m.2]}}
+              first: {value: {id: a, type: card, ref: a.0}}
+              second: {value: {id: b, type: card, ref: b.0}}
+              finish: {value: {id: c, type: card, ref: c.0}}
+      responses:
+        '200': { $ref: '#/components/responses/Observation' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: The choice violates the rules or uses an unavailable option. Previously accepted steps still stand.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: {code: ILLEGAL_CHOICE, message: Invalid choice}
+        default: { $ref: '#/components/responses/Failure' }
+  /duels/{id}/events:
+    parameters: *seatParams
+    get:
+      operationId: events
+      security: [{ SeatToken: [] }]
+      description: |
+        Start with GET /duels/d/events?limit=1, then request the next page with
+        GET /duels/d/events?after=t1&limit=1. Each page contains complete timing
+        points and shows only what this seat could see when each event occurred.
+        Omit after to start at the beginning, or supply a cursor to resume just
+        after it.
+
+        Apply each page only once, even if you fetch it again. Save the page cursor
+        only after applying the page successfully. Use that cursor for later reads.
+        A value of false for more means you reached the end at the time of the read.
+        If there are no new events, the service returns an empty array and the same
+        cursor.
+
+        To receive only new events, start from the snapshot cursor. An expired cursor
+        or one from another duel or seat returns 409 INVALID_CURSOR. Clear the local
+        event history and read again from the beginning. After reconnecting, also
+        fetch a fresh snapshot to recover the current choice request.
+      parameters:
+        - {name: after, in: query, schema: {type: string, minLength: 1}, example: t1}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}, example: 1}
+      responses:
+        '200':
+          description: Read timing points in order, then groups within each point and events within each group.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Page' }
+              example: {points: [{timingPointId: 0, closedBy: phase_started, eventGroups: [{eventGroupId: 0, events: [{eventId: 0, type: phase_started, playerId: 0, phase: main1}]}]}], cursor: t1, more: false}
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Failure' }
+components:
+  securitySchemes:
+    Organizer: {type: http, scheme: bearer, description: For duel creation only.}
+    SeatToken: {type: http, scheme: bearer, description: Valid for one seat in this duel only.}
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string, minLength: 1}, example: d}
+    API:
+      name: X-API-Version
+      in: header
+      schema: {type: string}
+      examples: {supported: {value: '1'}, incompatible: {value: '2'}}
+      description: An explicitly requested but unsupported protocol version returns 409 API_UNSUPPORTED.
+    Core:
+      name: X-Core-Version
+      in: header
+      schema: {type: string}
+      example: *core
+      description: Checks the rules version without changing it. A mismatch returns 409 CORE_UNSUPPORTED.
+  responses:
+    Failure:
+      description: |
+        For 400 INVALID_REQUEST, correct the request structure or parameters.
+        For CORE_REQUIRED, supply coreVersion. For INVALID_RESOURCE, choose valid resources.
+        For 401 UNAUTHORIZED, check the credentials. For 403 FORBIDDEN, check permissions
+        or wait for a choice request addressed to your seat.
+        For 404 NOT_FOUND, check the URL and duel ID. For 500 INTERNAL, fetch the latest
+        state before deciding whether to retry.
+        Use code for program logic. The message field is for display only.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: {code: INVALID_REQUEST, message: Invalid request}
+    Conflict:
+      description: |
+        For 409 API_UNSUPPORTED or CORE_UNSUPPORTED, fetch capabilities again and
+        check the versions. For STALE_REQUEST, fetch the current request. For FINISHED,
+        read the result. For INVALID_CURSOR, sync events again from the beginning.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          examples:
+            incompatible: {value: {code: API_UNSUPPORTED, message: Unsupported API version}}
+    Observation:
+      description: A full snapshot for the current seat. Submitting an answer and reading a snapshot return the same structure. The examples show different game states.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Snapshot' }
+          examples:
+            choose:
+              value:
+                duelId: d
+                coreVersion: *core
+                seat: 0
+                revision: r
+                cursor: t1
+                status: choose
+                request: &pass {id: q, seat: 0, type: action, purpose: player_action, options: [{ref: q.0, label: pass, kind: pass, detail: {type: pass, playerId: 0}}]}
+                view:
+                  status: playing
+                  viewerId: 0
+                  ruleset: &rules {id: *rule, version: 1}
+                  players: &players
+                    '0': {id: 0, lifePoints: 8000, deck: {count: 3}, hand: {count: 0}, extraDeck: [], monsterZone: [null], spellTrapZone: [null], graveyard: [], banishedCards: []}
+                    '1': {id: 1, lifePoints: 8000, deck: {count: 4}, hand: {count: 0}, extraDeck: [], monsterZone: [null], spellTrapZone: [null], graveyard: [], banishedCards: []}
+                  private: {playerId: 0, hand: []}
+                  activePlayerId: 0
+                  priorityPlayerId: 0
+                  turnNumber: 3
+                  phase: main1
+                  battleStep: null
+            waiting:
+              value:
+                duelId: d
+                coreVersion: *core
+                seat: 1
+                revision: s
+                cursor: u1
+                status: waiting
+                view:
+                  status: playing
+                  viewerId: 1
+                  ruleset: *rules
+                  players: *players
+                  private: {playerId: 1, hand: []}
+                  activePlayerId: 0
+                  priorityPlayerId: 0
+                  turnNumber: 3
+                  phase: main1
+                  battleStep: null
+  schemas:
+    CoreVersion:
+      description: The rules version is independent of the service build.
+      type: string
+      const: *core
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {enum: [INVALID_REQUEST, CORE_REQUIRED, INVALID_RESOURCE, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, API_UNSUPPORTED, CORE_UNSUPPORTED, STALE_REQUEST, FINISHED, INVALID_CURSOR, ILLEGAL_CHOICE, INTERNAL]}
+        message: &text {type: string, minLength: 1}
+    Capabilities:
+      type: object
+      additionalProperties: false
+      required: [apiVersion, coreVersions, build, pool, rulesets, decks, choiceTypes, features]
+      properties:
+        apiVersion: {const: '1'}
+        coreVersions: {type: array, minItems: 1, uniqueItems: true, items: { $ref: '#/components/schemas/CoreVersion' }}
+        build: {type: string, minLength: 1, description: Service build identifier independent of coreVersion.}
+        pool: {type: string, minLength: 1, description: Version identifier of the loaded card pool.}
+        rulesets: &strings {type: array, minItems: 1, uniqueItems: true, items: *text}
+        decks:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id, ruleId]
+            additionalProperties: false
+            properties: {id: *text, ruleId: *text}
+        choiceTypes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {enum: [action, card, zone, position, number, confirm, many, order]}
+        features: *strings
+    CreateDuel:
+      type: object
+      required: [coreVersion, ruleId, decks, seed, shuffle]
+      additionalProperties: false
+      properties:
+        coreVersion: { $ref: '#/components/schemas/CoreVersion' }
+        ruleId: *text
+        decks: {type: array, minItems: 2, maxItems: 2, items: *text}
+        seed: {type: integer, minimum: 0, maximum: 4294967295}
+        shuffle: {enum: [identity, randomized], description: Use identity to preserve input order or randomized to shuffle using the duel seed.}
+    Created:
+      type: object
+      required: [duelId, coreVersion, seats]
+      additionalProperties: false
+      properties:
+        duelId: *text
+        coreVersion: { $ref: '#/components/schemas/CoreVersion' }
+        seats:
+          type: array
+          minItems: 2
+          maxItems: 2
+          prefixItems:
+            - {properties: {seat: {const: 0}}}
+            - {properties: {seat: {const: 1}}}
+          allOf:
+            - items:
+                type: object
+                required: [seat, token]
+                additionalProperties: false
+                properties: {seat: &seat {enum: [0, 1]}, token: *text}
+    ChoiceRequest:
+      description: |
+        The id is valid only for this duel, seat, and step. It expires as soon as the
+        service accepts an answer. The purpose field describes the current task.
+
+        The order of options can guide a deterministic choice but implies no priority.
+        Use ref to distinguish options with the same label. References expire after
+        each step.
+
+        For action, card, zone, position, number, and confirm, select one listed option.
+        For many, submit any combination of distinct options within the size limits.
+        For order, the order of references in the answer determines the result.
+        To end material selection voluntarily, choose an option whose kind is finish.
+
+        The examples show how to pass priority, choose any two cards, and select
+        materials step by step in a separate duel. In that duel, choosing A leaves
+        only B. After choosing B, the player can finish or add C.
+
+        Seat 0 answers each example request. Seat 1 sees only the waiting status and
+        its own view. The selected field lets the answering seat review earlier choices.
+        Do not send it back.
+      type: object
+      required: [id, seat, type, purpose, options]
+      additionalProperties: false
+      properties:
+        id: *text
+        seat: *seat
+        type: {type: string}
+        purpose: *text
+        options:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [ref, label, kind]
+            additionalProperties: false
+            properties:
+              ref: *text
+              label: *text
+              kind: *text
+              detail: {type: object, description: "Visible action, card, position, or effect details. The fields depend on kind."}
+        selected: {type: array, items: {type: object}}
+        min: &count {type: integer, minimum: 0}
+        max: *count
+        repeat: {const: false}
+      oneOf:
+        - properties: {type: &single {enum: [action, card, zone, position, number, confirm]}, min: false, max: false, repeat: false}
+        - properties: {type: &multi {enum: [many, order]}}
+          required: [min, max, repeat]
+      examples:
+        - *pass
+        - id: m
+          seat: 0
+          type: many
+          purpose: fusion_material
+          min: 2
+          max: 2
+          repeat: false
+          options: [{ref: m.0, kind: card, label: A}, {ref: m.1, kind: card, label: B}, {ref: m.2, kind: card, label: C}]
+        - id: a
+          seat: 0
+          type: card
+          purpose: fusion_material
+          options: [{ref: a.0, kind: card, label: A}, {ref: a.1, kind: card, label: B}, {ref: a.2, kind: card, label: C}]
+        - id: b
+          seat: 0
+          type: card
+          purpose: fusion_material
+          selected: [{label: A}]
+          options: [{ref: b.0, kind: card, label: B}]
+        - id: c
+          seat: 0
+          type: card
+          purpose: fusion_material
+          selected: [{label: A}, {label: B}]
+          options: [{ref: c.0, kind: finish, label: Finish}, {ref: c.1, kind: card, label: C}]
+    ChoiceResponse:
+      type: object
+      description: Return only the current id, the original type, and the chosen references. Use distinct references within the allowed count. Omit actions, history, and game state.
+      oneOf:
+        - type: object
+          required: [id, type, ref]
+          additionalProperties: false
+          properties: {id: *text, type: *single, ref: *text}
+        - type: object
+          required: [id, type, refs]
+          additionalProperties: false
+          properties: {id: *text, type: *multi, refs: {type: array, uniqueItems: true, items: *text}}
+    Snapshot:
+      type: object
+      required: [duelId, coreVersion, seat, revision, cursor, status, view]
+      additionalProperties: false
+      properties:
+        duelId: *text
+        coreVersion: { $ref: '#/components/schemas/CoreVersion' }
+        seat: *seat
+        revision: {type: string, minLength: 1, description: Opaque revision for this seat. The current request can change without new events.}
+        cursor: {type: string, minLength: 1, description: End of the event history covered by this snapshot. The client may still have unread events.}
+        status: {enum: [choose, waiting, finished]}
+        view: { $ref: '#/components/schemas/View' }
+        request: { $ref: '#/components/schemas/ChoiceRequest' }
+      oneOf:
+        - required: [request]
+          properties: {status: {const: choose}, view: &playing {properties: {status: {const: playing}}}}
+        - properties: {status: {const: waiting}, request: false, view: *playing}
+        - properties: {status: {const: finished}, request: false, view: {properties: {status: {const: finished}}}}
+    View:
+      description: |
+        Both viewerId and private.playerId match the seat in the snapshot. Empty
+        slots contain null. Hidden cards appear as placeholders or only as a count.
+        Array indices start at zero.
+
+        Omitted context is either inapplicable or unavailable to this seat. Do not
+        infer hidden values. Additional fields describe state visible under the
+        current rules. Discard temporary information when a reveal, inspection, or
+        Chain ends.
+      type: object
+      required: [status, viewerId, ruleset, players, private]
+      properties:
+        viewerId: *seat
+        ruleset:
+          type: object
+          required: [id, version]
+          properties: {id: *text, version: {type: integer, minimum: 1}}
+        players:
+          type: object
+          required: ['0', '1']
+          additionalProperties: false
+          properties: {'0': { $ref: '#/components/schemas/Player' }, '1': { $ref: '#/components/schemas/Player' }}
+        private:
+          type: object
+          required: [playerId, hand]
+          additionalProperties: false
+          properties: {playerId: *seat, hand: &visibleCards {type: array, items: { $ref: '#/components/schemas/VisibleCard' }}}
+        confirmedOpponentHand: *visibleCards
+        revealedDeckCards: *visibleCards
+        activePlayerId: *seat
+        priorityPlayerId: *seat
+        turnNumber: {type: integer, minimum: 1}
+        phase: {enum: [draw, standby, main1, battle, main2, end]}
+        battleStep: {enum: [null, start, battle, damage, end]}
+        damage: {type: [object, 'null']}
+        attack:
+          type: [object, 'null']
+          required: [stage, attackingPlayerId, target]
+          properties:
+            stage: {enum: [declaration_response, continuing, replay_selection, damage_confirmation]}
+            attackingPlayerId: *seat
+            attackerZoneIndex: {type: [integer, 'null'], minimum: 0}
+            target:
+              type: object
+              required: [type, playerId]
+              properties: {type: {enum: [monster, player]}, playerId: *seat, zoneIndex: {type: [integer, 'null'], minimum: 0}}
+        chain:
+          type: [object, 'null']
+          required: [status, chains]
+          properties:
+            status: {enum: [chain_building, chain_resolving]}
+            currentResponderId: *seat
+            currentChainNumber: {type: integer, minimum: 1}
+            chains:
+              type: array
+              minItems: 1
+              items:
+                type: object
+                required: [chainNumber, activatingPlayerId, sourceCard, resolutionStatus]
+                properties:
+                  chainNumber: {type: integer, minimum: 1}
+                  activatingPlayerId: *seat
+                  sourceCard: { $ref: '#/components/schemas/VisibleCard' }
+                  resolutionStatus: {enum: [pending, applied, not_applied, effect_negated, activation_negated]}
+        result:
+          type: object
+          required: [outcome, reason]
+          additionalProperties: false
+          properties:
+            outcome: {enum: [win, draw]}
+            winnerId: *seat
+            loserId: *seat
+            reason: {enum: [life_points_zero, deck_out]}
+          oneOf:
+            - properties: {outcome: {const: win}}
+              required: [winnerId, loserId]
+            - properties: {outcome: {const: draw}, winnerId: false, loserId: false}
+      oneOf:
+        - required: [activePlayerId, priorityPlayerId, turnNumber, phase, battleStep]
+          properties: {status: {const: playing}, result: false}
+        - required: [result]
+          properties: {status: {const: finished}}
+    Player:
+      type: object
+      required: [id, lifePoints, deck, hand, extraDeck, monsterZone, spellTrapZone, graveyard, banishedCards]
+      properties:
+        id: *seat
+        lifePoints: {type: integer}
+        deck: &size {type: object, required: [count], additionalProperties: false, properties: {count: *count}}
+        hand: *size
+        extraDeck: &occupied {type: array, items: { $ref: '#/components/schemas/Card' }}
+        monsterZone: &zone {type: array, items: &slot {oneOf: [{type: 'null'}, { $ref: '#/components/schemas/Card' }]}}
+        spellTrapZone: *zone
+        fieldZone: *slot
+        graveyard: *visibleCards
+        banishedCards: *occupied
+        extraMonster:
+          type: object
+          description: Physical slots A and B have indices 5 and 6. From left to right, seat 0 sees A then B and seat 1 sees B then A. The other field describes the card in the opposite slot.
+          required: [slot, monster]
+          properties: {slot: {enum: [A, B]}, monster: { $ref: '#/components/schemas/Card' }, other: { $ref: '#/components/schemas/Card' }}
+    Card:
+      oneOf:
+        - { $ref: '#/components/schemas/VisibleCard' }
+        - type: object
+          required: [visibility]
+          additionalProperties: false
+          properties:
+            visibility: {const: hidden}
+            position: {const: face_down_defense}
+            presentation: {const: face_down}
+            banishReason: {type: string}
+            manualPositionLocked: {const: true}
+            temporaryControl: {type: object}
+            xyzMaterials: *visibleCards
+    VisibleCard:
+      type: object
+      description: |
+        The definitionId identifies the card definition. Use copyRef to distinguish
+        copies with the same name and objectRef to distinguish the current object
+        from other occurrences in the snapshot. Both references are valid only
+        within this snapshot.
+
+        The originalAtk and originalDef fields give the original values. A question
+        mark indicates an unknown value. Link Monsters have no DEF. The currentAtk
+        and currentDef fields give the publicly visible current values. The name
+        field holds the original name. The currentName field gives the name after
+        a change.
+      required: [visibility, definitionId, name, cardType, copyRef, objectRef, ownerId]
+      properties:
+        visibility: {const: visible}
+        definitionId: {type: integer, minimum: 1, maximum: 99999999}
+        name: *text
+        currentName: *text
+        cardType: {enum: [monster, spell, trap]}
+        copyRef: *text
+        objectRef: *text
+        ownerId: *seat
+        position: {enum: [attack, face_up_defense, face_down_defense]}
+        presentation: {enum: [face_up, face_down]}
+        originalAtk: &stat {oneOf: [{type: integer}, {const: '?'}]}
+        originalDef: *stat
+        currentAtk: *count
+        currentDef: *count
+        level: *count
+        rank: *count
+        xyzMaterials: *visibleCards
+    Page:
+      type: object
+      required: [points, cursor, more]
+      additionalProperties: false
+      properties:
+        cursor: *text
+        more: {type: boolean}
+        points:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [timingPointId, closedBy, eventGroups]
+            properties:
+              timingPointId: *count
+              closedBy: {type: string, minLength: 1, description: The rule that closed this timing point.}
+              eventGroups:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required: [eventGroupId, events]
+                  properties:
+                    eventGroupId: *count
+                    events:
+                      type: array
+                      minItems: 1
+                      items:
+                        type: object
+                        description: Events in the group describe visible outcomes of the same operation. Each type provides details visible at that time. Do not use them to track hidden objects later.
+                        required: [eventId, type]
+                        properties: {eventId: *count, type: *text}
